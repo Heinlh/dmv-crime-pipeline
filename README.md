@@ -15,6 +15,107 @@ across jurisdictions.
   ArcGIS)         fields only)    (the system of record)
 ```
 
+## Repository layout
+
+The codebase for the DMV Crime Watch dashboard, in the order a daily run
+uses it: fetch (`extractors/`), build (`load/`, `sql/`), publish
+(`export/`), and show (`site/`). Sections further down cover each part in
+detail: [How each source refreshes](#how-each-source-refreshes) for the
+extractors, [Which version the warehouse shows](#which-version-the-warehouse-shows)
+for the transform, the page table below for `site/`, and
+[Testing](#testing) for `tests/`.
+
+```
+dmv-crime-pipeline/
+├── run_pipeline.py              Entry point: extract all five sources, then load and export
+├── config.py                    Sources, field allowlists, incident keys, storage paths
+├── requirements.txt             Pipeline dependencies
+├── requirements-dev.txt         Test dependencies (pytest, Playwright)
+├── pytest.ini                   Test paths and the browser marker
+├── test_pipeline_offline.py     Original standalone offline smoke test
+├── README.md                    This file
+├── .gitignore                   Keeps generated data, the warehouse and .datastore/ out of git
+│
+├── extractors/                  1. FETCH: one module per agency, all landing through base.py
+│   ├── base.py                  HTTP, paging, refresh state, allowlists, change-detected landing
+│   ├── privacy.py               Coarsens PG County addresses to the block, rounds coordinates
+│   ├── moco.py                  Montgomery County MD (Socrata), incremental on :updated_at
+│   ├── pgc.py                   Prince George's County MD (Socrata), re-pulled when updated
+│   ├── dc.py                    DC MPD (ArcGIS, one layer per year), incremental on REPORT_DAT
+│   ├── fairfax.py               Fairfax County VA (ArcGIS, 3 services), incremental on report date
+│   └── pwc.py                   Prince William County VA (ArcGIS), re-pulled when edited
+│
+├── load/
+│   └── load_duckdb.py           2. BUILD: rebuilds DuckDB from the raw zone, then runs sql/
+├── sql/
+│   ├── schema.sql               Schemas, DC offense map, fact table, daily_counts view
+│   └── transform.sql            Raw to fct_incidents: latest version, unified taxonomy, severity
+│
+├── export/                      3. PUBLISH: warehouse to site data, share card, email
+│   ├── export_site_data.py      Writes site/data/*.json (summary, incidents, trends, digest, ...)
+│   ├── analysis.py              Statistical corrections: aoristic, nowcast, FDR signal detection
+│   ├── render_og_card.py        Daily 1200x630 share card (site/og/daily.png)
+│   └── send_digest_email.py     Sends the daily brief via Buttondown (no-op without a key)
+│
+├── site/                        4. SHOW: the dashboard, static HTML/CSS/JS with no build step
+│   ├── index.html               Live map, KPI cards, search, hotspots, playback
+│   ├── events.html              Searchable incident log, last 90 days
+│   ├── trends.html              Trends since 2016, counts or per 100k
+│   ├── daily.html               Daily Brief and anomaly signals
+│   ├── methodology.html         The three statistical corrections, measured each run
+│   ├── about.html               Sources, mechanics and caveats, for visitors
+│   ├── alerts.html              Email signup (Buttondown)
+│   ├── privacy.html             Privacy policy
+│   ├── contact.html             Contact page
+│   ├── js/
+│   │   ├── common.js            Shared taxonomy labels, colors, formatters, JSON loading
+│   │   ├── home.js              Script for index.html
+│   │   ├── events.js            Script for events.html
+│   │   ├── trends.js            Script for trends.html
+│   │   ├── daily.js             Script for daily.html
+│   │   └── methodology.js       Script for methodology.html
+│   ├── css/style.css            Site styles
+│   ├── sw.js                    Service worker: network first, last-seen copy offline
+│   ├── manifest.webmanifest     Installable web app manifest
+│   ├── icons/                   App icons
+│   ├── data/                    Generated each run, not in git: JSON the pages read
+│   └── og/                      Generated each run, not in git: the share card
+│
+├── scripts/
+│   ├── datastore.sh             Opens and saves the `data` branch as a worktree in CI
+│   ├── migrate_raw_zone.py      One-time seeding of the `data` branch from the old cache
+│   └── data_branch_readme.md    The README placed on the `data` branch
+│
+├── tests/                       pytest suite in four tiers (see Testing)
+│   ├── fakes.py                 In-memory stand-ins for the five agency APIs
+│   ├── conftest.py              Per-test temp storage and the faked agencies
+│   ├── unit/                    Allowlists, privacy, change detection, paths, migration
+│   ├── integration/             Extractors on the fakes, late records, transform, datastore.sh
+│   ├── e2e/                     Several simulated days carried by a `data` branch
+│   └── browser/                 The built site in Chromium through Playwright
+│
+├── docs/
+│   └── dbt-migration.md         Guide for moving the SQL layer to dbt-duckdb
+│
+└── .github/workflows/
+    ├── pipeline.yml             Daily: fetch, save data branch, build, email, deploy to Pages
+    ├── test.yml                 Runs the test suite on every pull request
+    └── probe.yml                Manual: fetch a URL from a runner to inspect an agency API
+```
+
+The data itself is not on `main`. It lives on the `data` branch:
+
+```
+data (branch)
+├── raw/{source}/extract_date=YYYY-MM-DD/{source}_YYYY-MM-DD_HHMMSS.parquet
+├── state/watermarks.json        Each source's refresh progress
+└── README.md
+```
+
+Locally, without the `DMV_RAW_DIR` and `DMV_STATE_PATH` overrides, the
+pipeline writes to `data/` and `state/` in the checkout instead; both are
+git-ignored, as are `site/data/` and `site/og/`.
+
 ## Where the data lives
 
 | What | Where | Lifetime |
